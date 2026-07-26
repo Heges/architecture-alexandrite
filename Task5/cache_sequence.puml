@@ -1,0 +1,70 @@
+@startuml
+title Чтение списка заказов и изменение статуса
+
+actor "Оператор" as Operator
+participant "MES UI" as UI
+participant "MES API" as API
+database "Redis" as Cache
+database "MES DB\n(source of truth)" as DB
+
+== Чтение списка заказов ==
+
+Operator -> UI: Открывает список по статусу
+UI -> API: GET /orders?status&page&size
+API -> Cache: GET mes:orders:version:{status}
+Cache --> API: version
+API -> Cache: GET mes:orders:{status}:v{version}:\npage:{page}:size:{size}
+
+alt Cache hit
+  Cache --> API: Список заказов
+  API --> UI: 200 OK + список
+else Cache miss или Redis недоступен
+  Cache --> API: null / error
+  API -> DB: SELECT необходимые поля\nWHERE status = ?\nORDER BY created_at DESC\nLIMIT ? OFFSET ?
+  DB --> API: Список заказов
+  opt Redis доступен
+    API -> Cache: SET key = список, EX 30 секунд
+    Cache --> API: OK
+  end
+  API --> UI: 200 OK + список
+end
+
+UI --> Operator: Показывает новые заказы
+
+== Изменение статуса заказа ==
+
+Operator -> UI: Берёт заказ в работу
+UI -> API: PATCH /orders/{id}/status\nMANUFACTURING_STARTED
+API -> DB: BEGIN
+API -> DB: UPDATE order SET status = newStatus\nWHERE id = ? AND status = oldStatus
+
+alt Статус успешно изменён
+  DB --> API: 1 row updated
+  API -> DB: COMMIT
+  DB --> API: OK
+  API -> Cache: INCR version:{oldStatus}\nINCR version:{newStatus}
+  alt Инвалидация успешна
+    Cache --> API: Новые версии
+  else Redis недоступен
+    Cache --> API: error
+    note right of API
+      Записать ERROR и метрику.
+      Изменение в БД не откатывать.
+      Старые ключи исчезнут по TTL.
+    end note
+  end
+  API --> UI: 200 OK
+  UI --> Operator: Заказ назначен
+else Заказ уже взят
+  DB --> API: 0 rows updated
+  API -> DB: ROLLBACK
+  API --> UI: 409 Conflict
+  UI --> Operator: Заказ уже взят другим оператором
+end
+
+note over API,DB
+  MES DB — единственный источник истины.
+  Redis используется только для чтения списка.
+end note
+
+@enduml
